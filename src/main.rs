@@ -124,6 +124,13 @@ fn markdown_format(
         },
         // コードは琥珀の明るい側。地の色は変えられない（Format は色と書体だけ）。
         highlight::Kind::Code => color(KOHAKU_SOFT),
+        // ノート内検索（issue 11）。一致はパレットの一致文字と同じ琥珀。現在の一致は
+        // 明るい側の太字にして、**色だけでなく太さでも**ほかの一致と見分けられるようにする。
+        highlight::Kind::Match => color(KOHAKU),
+        highlight::Kind::CurrentMatch => iced::advanced::text::highlighter::Format {
+            color: Some(KOHAKU_SOFT),
+            font: Some(Font { weight: iced::font::Weight::Bold, ..EDITOR_FONT }),
+        },
     }
 }
 
@@ -168,6 +175,9 @@ const EDITOR_ID: &str = "editor";
 /// リネームの入力欄を名指しする ID。
 const RENAME_INPUT_ID: &str = "rename-input";
 
+/// ノート内検索の入力欄を名指しする ID（issue 11）。
+const FIND_INPUT_ID: &str = "find-input";
+
 /// 新規ノートのファイル名。秒精度なので同一秒の連打は衝突する
 /// （`vault::reserve_unique` が枝番を付けて防ぐ）。
 const NEW_NOTE_NAME_FORMAT: &str = "%Y-%m-%d-%H%M%S";
@@ -194,6 +204,27 @@ struct Palette {
     matches: Vec<Hit>,
     /// いま選んでいる `matches` の位置。
     selected: usize,
+}
+
+/// ノート内検索の欄（`Cmd+F`。issue 11）。閉じているときは `None`。
+///
+/// **一致の一覧は持たない。** 欄を開いたままエディタへ戻って本文を書き換えられるので、
+/// 持てば古くなる。打鍵・`Cmd+G` のたびに本文から数え直す（100 KB で数十 µs）。
+struct FindBar {
+    query: String,
+    /// 打つたびに一致を探し始める位置 `(行, 列)`。**開いた時点のカーソル（選択の始端）で固定する。**
+    /// 打鍵ごとに今のカーソルから探し直すと、`墨` → `墨汁` と打ち足すたびに一致が先へずれる。
+    origin: (usize, usize),
+    /// 現在の一致 `(行, 行内のバイト範囲)`。一致が無ければ `None`。
+    ///
+    /// 欄を開いたまま本文を編集すると古くなるが、数え直さない。指す先が一致でなくなれば
+    /// ハイライタが太字にしないだけで、`Cmd+G` は今のカーソルから探し直す。
+    current: Option<(usize, std::ops::Range<usize>)>,
+    /// 本文に一致が 1 つでもあるか。**偽なら欄に「一致なし」を出す。**
+    ///
+    /// `current` とは別に持つのは、編集のたびに数え直すため（`mark_edited`）。`current` で
+    /// 代用すると、欄を開いたまま無かった語を打ち足しても「一致なし」が消えない。
+    found: bool,
 }
 
 /// パレットの 1 行。**タイトルに当たったのか本文に当たったのかで見せ方が変わる。**
@@ -251,6 +282,8 @@ struct App {
     /// リネーム入力中の名前（`Cmd+R`）。開いていないときは `None`。
     /// パレットとは同時に開かない（開くときに互いを畳む）。
     rename: Option<String>,
+    /// ノート内検索の欄（`Cmd+F`。issue 11）。パレット・リネームとは同時に開かない。
+    find: Option<FindBar>,
     /// 読み取り専用プレビュー（`Cmd+Shift+V`。ADR-0019）。`None` は編集モード。
     ///
     /// **パース済みの結果を持つ。** `view()` でパースすると打鍵・フレームのたびに全文パースが
@@ -501,6 +534,20 @@ enum Message {
     PaletteQueryChanged(String),
     /// パレットを閉じる。✕ ボタンと背景クリックから飛ぶ。
     PaletteClose,
+    /// `Cmd+F`。ノート内検索の欄を開く（issue 11）。開いていれば欄へ戻って検索語を全選択する。
+    FindOpen,
+    FindQueryChanged(String),
+    /// 検索欄への `Cmd+V`。**⌘ のガード（ADR-0010）を通さない**ために `on_input` と分けてある。
+    /// 中身は貼り付けた後の欄の値全体（`text_input` の `on_paste`）。
+    FindQueryPasted(String),
+    /// 検索欄の `Enter`。`Shift` 付きなら前へ、無ければ次へ。
+    ///
+    /// **`text_input` の `on_submit` で受ける。** subscription で `Enter` を拾うと、欄を開いたまま
+    /// エディタへ戻って打った改行でも一致が進む。`on_submit` は欄にフォーカスがあるときしか来ない。
+    FindSubmit,
+    /// `Cmd+G` / `Shift+Cmd+G`。次・前の一致へ。末尾・先頭で反対の端へ回る。
+    FindNext,
+    FindPrevious,
     /// `Cmd+Shift+V`。エディタと読み取り専用プレビューを行き来する（ADR-0019）。
     TogglePreview,
     /// プレビュー内のリンククリック。既定ブラウザで開く。
@@ -734,6 +781,7 @@ fn boot(root: PathBuf, load: vault::Load, load_ms: f64) -> App {
         content: text_editor::Content::new(),
         palette: None,
         rename: None,
+        find: None,
         preview: None,
         modifiers: keyboard::Modifiers::empty(),
         dirty_since: None,
@@ -1157,6 +1205,9 @@ fn replace_content(app: &mut App, text: &str) {
     app.undo.clear();
     app.redo.clear();
     app.edit_group = None;
+    // 検索欄を閉じる（issue 11 の決定）。開いたままだと、前のノートの「現在の一致」が
+    // 新しいノートの無関係な位置を指して塗られる。
+    app.find = None;
 }
 
 /// 本文へアクションを当てる。**編集なら dirty を立てる**（カーソル移動・クリックでは立てない）。
@@ -1176,6 +1227,14 @@ fn mark_edited(app: &mut App) {
         app.last_edit = Instant::now();
         // **false → true の遷移でだけ**記録する。
         app.dirty_since.get_or_insert_with(Instant::now);
+    }
+    // 検索欄を開いたまま編集したら「一致なし」を数え直す（issue 11）。**本文が変わった後**に
+    // 通る合流点なのでここに置く。最初の一致で打ち切るので、一致がある間はほぼ只。
+    if let Some(find) = &mut app.find {
+        find.found = app
+            .content
+            .lines()
+            .any(|line| !fuzzy::find_all(&find.query, &line.text).is_empty());
     }
 }
 
@@ -1235,6 +1294,70 @@ fn move_to_line_start(app: &mut App, line: usize) {
 }
 
 /// カーソルを `line` 行目の `column` バイト目へ置く（選択なし）。
+/// 本文の全一致を `(行, 行内のバイト範囲)` で前から返す（ノート内検索。issue 11）。
+///
+/// **行ごとに探す。** 検索欄は 1 行入力で改行を含まないので、行をまたぐ一致は起こらない。
+/// ハイライタも行ごとに同じ `fuzzy::find_all` で塗るので、飛ぶ先と塗る範囲がずれない。
+fn find_matches(
+    content: &text_editor::Content,
+    query: &str,
+) -> Vec<(usize, std::ops::Range<usize>)> {
+    content
+        .lines()
+        .enumerate()
+        .flat_map(|(line, text)| {
+            fuzzy::find_all(query, &text.text)
+                .into_iter()
+                .map(move |range| (line, range))
+        })
+        .collect()
+}
+
+/// 選択の `(始端, 終端)` を `(行, 列)` で返す。選択が無ければ両方ともカーソル位置。
+///
+/// `cursor().selection` は選択の起点（アンカー）で、カーソルより前とは限らない
+/// （右から左へ選べば後ろにある）ので、並べ直して返す。
+fn selection_bounds(content: &text_editor::Content) -> ((usize, usize), (usize, usize)) {
+    let cursor = content.cursor();
+    let at = |p: iced::advanced::text::editor::Position| (p.line, p.column);
+    let position = at(cursor.position);
+    let anchor = cursor.selection.map_or(position, at);
+    (position.min(anchor), position.max(anchor))
+}
+
+/// 一致を選択状態にし、現在の一致として覚える。`None`（一致なし）ならカーソルは動かさない。
+///
+/// **本文には触らない**ので dirty は立たない（開閉と移動だけでは mtime を動かさない。issue 11）。
+/// カーソルが飛ぶので、undo の区切りは倒す（離れた場所の編集が 1 ステップに混ざらないように）。
+fn jump_to_match(app: &mut App, target: Option<(usize, std::ops::Range<usize>)>) {
+    use iced::advanced::text::editor::{Cursor, Position};
+
+    if let Some((line, range)) = &target {
+        app.content.move_to(Cursor {
+            position: Position { line: *line, column: range.end },
+            selection: Some(Position { line: *line, column: range.start }),
+        });
+        app.edit_group = None;
+    }
+    if let Some(find) = &mut app.find {
+        find.found = target.is_some();
+        find.current = target;
+    }
+}
+
+/// ハイライタへ渡す検索の設定（issue 11）。閉じていれば空で、何も塗らない。
+///
+/// `view()` から呼ぶので**組み立てるだけ**にする。一致を数えるのはハイライタの中（描画の段）。
+fn find_highlight(app: &App) -> highlight::Find {
+    app.find
+        .as_ref()
+        .map(|find| highlight::Find {
+            query: find.query.clone(),
+            current: find.current.as_ref().map(|(line, range)| (*line, range.start)),
+        })
+        .unwrap_or_default()
+}
+
 fn put_cursor_at(app: &mut App, line: usize, column: usize) {
     use iced::advanced::text::editor::{Cursor, Position};
 
@@ -1778,6 +1901,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             if app.palette.is_none() {
                 // リネームと検索は同時に開かない。再押下ではクエリを消さない。
                 app.rename = None;
+                app.find = None;
                 app.palette = Some(Palette {
                     query: String::new(),
                     matches: refilter(&app.notes, ""),
@@ -2378,6 +2502,88 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::PaletteClose => app.palette = None,
+        Message::FindOpen => {
+            // 探す本文が画面に無いときは開かない（未選択・プレビュー中）。
+            if app.selected.is_none() || app.preview.is_some() {
+                return Task::none();
+            }
+            let input = || iced::widget::Id::new(FIND_INPUT_ID);
+            if app.find.is_some() {
+                return Task::batch([
+                    iced::widget::operation::focus(input()),
+                    iced::widget::operation::select_all(input()),
+                ]);
+            }
+            let (start, _) = selection_bounds(&app.content);
+            app.find = Some(FindBar {
+                query: String::new(),
+                origin: start,
+                current: None,
+                found: false,
+            });
+            return iced::widget::operation::focus(input());
+        }
+        Message::FindQueryChanged(query) => {
+            // パレットと同じ理由で ⌘ 付きの打鍵は受け取らない（ADR-0010）。`Cmd+G` の `g` が
+            // 入ると検索語が変わって一致が消える。
+            if app.modifiers.command() {
+                return Task::none();
+            }
+            return update(app, Message::FindQueryPasted(query));
+        }
+        Message::FindQueryPasted(query) => {
+            let Some(find) = &mut app.find else {
+                return Task::none();
+            };
+            let matches = find_matches(&app.content, &query);
+            find.query = query;
+            let origin = find.origin;
+            let target = matches
+                .iter()
+                .find(|(line, range)| (*line, range.start) >= origin)
+                .or(matches.first())
+                .cloned();
+            jump_to_match(app, target);
+        }
+        Message::FindSubmit => {
+            return update(
+                app,
+                if app.modifiers.shift() {
+                    Message::FindPrevious
+                } else {
+                    Message::FindNext
+                },
+            );
+        }
+        Message::FindNext => {
+            let Some(find) = &app.find else {
+                return Task::none();
+            };
+            // 選択の終端から後ろを探す。直前に飛んだ一致はそこで終わっているので、次の一致から当たる
+            // （一致は重ならない）。エディタでカーソルを動かしていれば、そこから後ろになる。
+            let (_, end) = selection_bounds(&app.content);
+            let matches = find_matches(&app.content, &find.query);
+            let target = matches
+                .iter()
+                .find(|(line, range)| (*line, range.start) >= end)
+                .or(matches.first())
+                .cloned();
+            jump_to_match(app, target);
+        }
+        Message::FindPrevious => {
+            let Some(find) = &app.find else {
+                return Task::none();
+            };
+            let (start, _) = selection_bounds(&app.content);
+            let matches = find_matches(&app.content, &find.query);
+            let target = matches
+                .iter()
+                .rev()
+                .find(|(line, range)| (*line, range.end) <= start)
+                .or(matches.last())
+                .cloned();
+            jump_to_match(app, target);
+        }
         Message::TogglePreview => {
             // 出入りは表示の切り替えだけ。**編集ではない**ので dirty には触らない
             // （無編集の切替でディスクに書かない、と同じ規律）。
@@ -2404,6 +2610,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 return Task::none();
             };
             app.palette = None;
+            app.find = None;
             let current = app.notes[index]
                 .path
                 .file_name()
@@ -2480,12 +2687,29 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
 
                 // **上に何か被さっている間は、見えていない画面を触らせない。**
                 // ADR-0016 で Control 系をフォーカスで塞いだのと同じ理由。
-                let bare = app.palette.is_none() && app.rename.is_none();
+                let bare = app.palette.is_none() && app.rename.is_none() && app.find.is_none();
                 let shortcut = match key.as_ref() {
+                    // ノート内検索（issue 11）。開いている検索欄の上でもう一度押せば欄へ戻る。
+                    keyboard::Key::Character("f") if app.palette.is_none() && app.rename.is_none() => {
+                        Some(Message::FindOpen)
+                    }
+                    // macOS の winit は Cmd 付きのとき Shift の効いた文字を `key` にするので
+                    // `Shift+Cmd+G` は `"G"` で来る（大文字小文字の両方を受ける）。
+                    keyboard::Key::Character(c) if c.eq_ignore_ascii_case("g") && app.find.is_some() => {
+                        Some(if modifiers.shift() {
+                            Message::FindPrevious
+                        } else {
+                            Message::FindNext
+                        })
+                    }
                     // 新規作成・リネーム・退避はパレットが開いていても効く（中で畳む）。
                     keyboard::Key::Character("n") => Some(Message::NewNote),
                     keyboard::Key::Character("r") => Some(Message::RenameStarted),
-                    keyboard::Key::Named(Named::Backspace) => Some(Message::DeleteNote),
+                    // **検索欄が開いている間は退避しない**（issue 11 の Codex レビュー）。入力欄で
+                    // `Cmd+⌫` は「行頭まで消す」の手癖で、検索語を消すつもりでノートが消える。
+                    keyboard::Key::Named(Named::Backspace) if app.find.is_none() => {
+                        Some(Message::DeleteNote)
+                    }
                     // `Cmd+Shift+V` でエディタとプレビューを行き来する（ADR-0019）。
                     //
                     // **ここのトグルは成立する。** ADR-0004 で `Cmd+P` のトグルを諦めたのは、
@@ -2525,6 +2749,16 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                     }
                     _ => {}
                 }
+            }
+
+            // 検索欄の Escape は欄を閉じ、エディタへフォーカスを戻す（issue 11）。現在の一致は
+            // 選択のまま残る（エディタはフォーカスがある間しか選択を描かないので、戻すと見える）。
+            // パレット・リネームとは同時に開かないので、ここで順序を気にする相手はいない。
+            if app.find.is_some()
+                && matches!(&key, keyboard::Key::Named(keyboard::key::Named::Escape))
+            {
+                app.find = None;
+                return iced::widget::operation::focus(iced::widget::Id::new(EDITOR_ID));
             }
 
             // プレビュー中の Escape は編集へ戻る。「一時的に被さったものは Escape で畳む」
@@ -3137,7 +3371,7 @@ fn editor_pane(app: &App) -> Element<'_, Message> {
     if let Some(preview) = &app.preview {
         return preview_pane(preview);
     }
-    text_editor(&app.content)
+    let editor = text_editor(&app.content)
         .id(iced::widget::Id::new(EDITOR_ID))
         .on_action(Message::Edit)
         .key_binding(editor_key_binding)
@@ -3147,10 +3381,53 @@ fn editor_pane(app: &App) -> Element<'_, Message> {
         // 日本語には単語境界がほぼ無く、既定の `Word` だと長い段落が 1 つの巨大な単語になる。
         .wrapping(iced::advanced::text::Wrapping::WordOrGlyph)
         // syntect の既製テーマではなく自前の Markdown ハイライタ（`highlight.rs` の doc 参照）。
-        .highlight_with::<highlight::MarkdownHighlighter>((), markdown_format)
+        .highlight_with::<highlight::MarkdownHighlighter>(find_highlight(app), markdown_format)
         .style(editor_style)
-        .height(Fill)
-        .into()
+        .height(Fill);
+
+    // **エディタは開閉に関わらず常に 2 番目の子に置く。** iced は子を位置で突き合わせて
+    // widget の状態を引き継ぐので、検索欄の有無で位置が変わるとエディタの状態
+    // （フォーカス・ハイライタ）が作り直される。閉じている間は大きさ 0 の空きを置く。
+    let bar: Element<'_, Message> = match &app.find {
+        Some(find) => find_bar(find),
+        None => iced::widget::Space::new().into(),
+    };
+    column![bar, editor].into()
+}
+
+/// ノート内検索の欄（`Cmd+F`。issue 11）。エディタと同じ淡墨の面の上端に置く。
+///
+/// 一致の数は出さない（今の要求に無い。数えると本文の編集のたびに数え直しが要る）。
+/// 出すのは「一致なし」だけで、打っても何も光らない理由をその場で分かるようにする。
+fn find_bar(find: &FindBar) -> Element<'_, Message> {
+    let input = text_input("ノート内を検索…", &find.query)
+        .id(iced::widget::Id::new(FIND_INPUT_ID))
+        .on_input(Message::FindQueryChanged)
+        .on_paste(Message::FindQueryPasted)
+        .on_submit(Message::FindSubmit)
+        .padding(6)
+        .size(14)
+        .width(Length::Fixed(280.0));
+
+    let status = if !find.query.is_empty() && !find.found {
+        text("一致なし").size(11).color(KARACHA)
+    } else {
+        text("").size(11)
+    };
+
+    container(
+        row![
+            input,
+            status,
+            iced::widget::space::horizontal(),
+            text("⏎ 次・⇧⏎ 前・⌘G / ⇧⌘G・esc で閉じる").size(10).color(KASUMI),
+        ]
+        .spacing(10)
+        .align_y(iced::Alignment::Center),
+    )
+    .padding([6, 12])
+    .style(|_theme: &iced::Theme| container::background(TANBOKU))
+    .into()
 }
 
 /// ノートが 1 件も無いときの面。エディタと同じ淡墨に、`Cmd+N` の案内だけを置く。
@@ -8672,5 +8949,270 @@ mod tests {
             assert_eq!(advance("漢"), advance("a") * 2.0, "{label}: 英字と漢字が 1:2 でない");
             assert_eq!(advance("i"), advance("W"), "{label}: 英字が等幅でない");
         }
+    }
+
+    // ── ノート内検索（issue 11）───────────────────────────────
+
+    /// `text` を本文にしたノートを開き、カーソルを `(line, column)` に置く。
+    fn app_with_body(name: &str, text: &str, line: usize, column: usize) -> (TempDir, App) {
+        let (dir, mut app) = app_with_vault(name);
+        send(&mut app, Message::NoteSelected(0));
+        replace_content(&mut app, text);
+        put_cursor_at(&mut app, line, column);
+        (dir, app)
+    }
+
+    /// `Cmd+F` を押して `query` を打つ。打鍵は subscription の実経路（`Message::Key`）を通す。
+    fn find_in(app: &mut App, query: &str) {
+        send(app, pressed(key("f"), keyboard::Modifiers::COMMAND));
+        send(app, Message::FindQueryChanged(query.to_string()));
+    }
+
+    fn cursor_at(
+        line: usize,
+        column: usize,
+        anchor: Option<(usize, usize)>,
+    ) -> iced::advanced::text::editor::Cursor {
+        use iced::advanced::text::editor::{Cursor, Position};
+        Cursor {
+            position: Position { line, column },
+            selection: anchor.map(|(line, column)| Position { line, column }),
+        }
+    }
+
+    /// **日本語本文で `Cmd+F` → 2 文字入力 → カーソルより後ろの最初の一致が選択されること**
+    /// （issue 11 の受け入れ条件）。列はバイト位置で張る。打ち足しても起点は開いた時点の
+    /// カーソルのまま（`墨` → `墨汁` で一致が先へずれない）。
+    #[test]
+    fn cmd_f_selects_the_first_match_after_the_cursor() {
+        let (_dir, mut app) = app_with_body("find-first", "墨汁と硯\n墨\n墨汁を磨る", 0, 3);
+
+        send(&mut app, pressed(key("f"), keyboard::Modifiers::COMMAND));
+        assert!(app.find.is_some(), "Cmd+F で検索欄が開かない");
+
+        send(&mut app, Message::FindQueryChanged("墨".to_string()));
+        assert_eq!(app.content.selection().as_deref(), Some("墨"));
+        assert_eq!(app.content.cursor(), cursor_at(1, 3, Some((1, 0))), "カーソルより後ろの一致でない");
+
+        send(&mut app, Message::FindQueryChanged("墨汁".to_string()));
+        assert_eq!(app.content.selection().as_deref(), Some("墨汁"));
+        assert_eq!(
+            app.content.cursor(),
+            cursor_at(2, 6, Some((2, 0))),
+            "起点が開いた時点のカーソルから動いている",
+        );
+    }
+
+    /// カーソルより後ろに一致が無ければ先頭へ回ること。
+    #[test]
+    fn the_first_match_wraps_to_the_top() {
+        let (_dir, mut app) = app_with_body("find-wrap-first", "墨\n硯\n筆", 2, 0);
+        find_in(&mut app, "墨");
+        assert_eq!(app.content.cursor(), cursor_at(0, 3, Some((0, 0))));
+    }
+
+    /// **`Cmd+G` で次へ、末尾で先頭へ回り、`Shift+Cmd+G` で前へ戻ること**（受け入れ条件）。
+    /// macOS の winit は Cmd 付きのとき Shift の効いた文字を `key` にするので、`"G"` も受ける。
+    #[test]
+    fn cmd_g_steps_through_matches_and_wraps() {
+        let (_dir, mut app) = app_with_body("find-next", "墨\nと墨\n墨", 0, 0);
+        find_in(&mut app, "墨");
+        assert_eq!(app.content.cursor(), cursor_at(0, 3, Some((0, 0))));
+
+        let cmd = keyboard::Modifiers::COMMAND;
+        send(&mut app, pressed(key("g"), cmd));
+        assert_eq!(app.content.cursor(), cursor_at(1, 6, Some((1, 3))));
+        send(&mut app, pressed(key("g"), cmd));
+        assert_eq!(app.content.cursor(), cursor_at(2, 3, Some((2, 0))));
+        send(&mut app, pressed(key("g"), cmd));
+        assert_eq!(app.content.cursor(), cursor_at(0, 3, Some((0, 0))), "末尾から先頭へ回らない");
+
+        let shift_cmd = cmd | keyboard::Modifiers::SHIFT;
+        send(&mut app, pressed(key("G"), shift_cmd));
+        assert_eq!(app.content.cursor(), cursor_at(2, 3, Some((2, 0))), "先頭から末尾へ回らない");
+        send(&mut app, pressed(key("g"), shift_cmd));
+        assert_eq!(app.content.cursor(), cursor_at(1, 6, Some((1, 3))));
+    }
+
+    /// 検索欄の `Enter` は次へ、`Shift+Enter` は前へ（`on_submit` で届く。Shift は控えた修飾で見る）。
+    #[test]
+    fn enter_in_the_find_field_steps_forward_and_shift_enter_back() {
+        let (_dir, mut app) = app_with_body("find-enter", "墨\n墨\n墨", 0, 0);
+        find_in(&mut app, "墨");
+
+        send(&mut app, Message::FindSubmit);
+        assert_eq!(app.content.cursor(), cursor_at(1, 3, Some((1, 0))));
+
+        app.modifiers = keyboard::Modifiers::SHIFT;
+        send(&mut app, Message::FindSubmit);
+        assert_eq!(app.content.cursor(), cursor_at(0, 3, Some((0, 0))));
+    }
+
+    /// 一致が無ければカーソルを動かさず、現在の一致も持たないこと（「一致なし」を出す根拠）。
+    #[test]
+    fn no_match_leaves_the_cursor_alone() {
+        let (_dir, mut app) = app_with_body("find-none", "墨と硯", 0, 3);
+        find_in(&mut app, "筆");
+        assert_eq!(app.content.cursor(), cursor_at(0, 3, None));
+        assert_eq!(app.find.as_ref().and_then(|f| f.current.clone()), None);
+
+        send(&mut app, pressed(key("g"), keyboard::Modifiers::COMMAND));
+        assert_eq!(app.content.cursor(), cursor_at(0, 3, None), "一致が無いのに Cmd+G で動いた");
+    }
+
+    /// ハイライタへ渡す設定が、検索語と現在の一致の `(行, 開始バイト)` を指すこと。
+    /// 閉じているときは空（何も塗らない）。
+    #[test]
+    fn the_highlighter_sees_the_query_and_the_current_match() {
+        let (_dir, mut app) = app_with_body("find-highlight", "硯\nと墨", 0, 0);
+        assert_eq!(find_highlight(&app), highlight::Find::default());
+
+        find_in(&mut app, "墨");
+        assert_eq!(find_highlight(&app), highlight::Find {
+            query: "墨".to_string(),
+            current: Some((1, 3)),
+        });
+    }
+
+    /// **`Escape` で閉じ、カーソル（現在の一致の選択）はその場に残ること**（issue 11）。
+    #[test]
+    fn escape_closes_the_find_field_and_keeps_the_selection() {
+        let (_dir, mut app) = app_with_body("find-escape", "硯と墨", 0, 0);
+        find_in(&mut app, "墨");
+
+        send(&mut app, pressed(named(keyboard::key::Named::Escape), keyboard::Modifiers::empty()));
+        assert!(app.find.is_none(), "Escape で閉じない");
+        assert_eq!(app.content.selection().as_deref(), Some("墨"), "選択が残っていない");
+        assert_eq!(find_highlight(&app), highlight::Find::default(), "閉じたのに一致が塗られたまま");
+    }
+
+    /// **開閉と移動だけでは dirty が立たず、ディスクに書かず mtime も動かないこと**（受け入れ条件）。
+    #[test]
+    fn finding_does_not_touch_the_file() {
+        let (_dir, mut app) = app_with_vault("find-clean");
+        send(&mut app, Message::NoteSelected(0));
+        let path = app.notes[0].path.clone();
+        let before = mtime(&path);
+
+        find_in(&mut app, "本文");
+        send(&mut app, pressed(key("g"), keyboard::Modifiers::COMMAND));
+        send(&mut app, Message::FindSubmit);
+        send(&mut app, pressed(named(keyboard::key::Named::Escape), keyboard::Modifiers::empty()));
+        assert_eq!(app.content.selection().as_deref(), Some("本文"), "検索が効いていない");
+
+        assert!(!is_dirty(&app), "検索しただけで dirty が立った");
+        send(&mut app, Message::NoteSelected(1));
+        flush_saves(&mut app);
+        assert_eq!(app.saves, 0, "検索しただけでディスクに書いた");
+        assert_eq!(mtime(&path), before, "mtime が動いた");
+    }
+
+    /// ⌘ を押している間の入力は検索欄に入れないこと（ADR-0010）。`Cmd+G` の `g` が混入すると、
+    /// 次へ進むつもりで検索語が `墨g` になって一致が消える。
+    #[test]
+    fn command_keys_do_not_leak_into_the_find_field() {
+        let (_dir, mut app) = app_with_body("find-leak", "墨", 0, 0);
+        find_in(&mut app, "墨");
+
+        app.modifiers = keyboard::Modifiers::COMMAND;
+        send(&mut app, Message::FindQueryChanged("墨g".to_string()));
+        assert_eq!(app.find.as_ref().map(|f| f.query.as_str()), Some("墨"));
+    }
+
+    /// **ノートを切り替えたら検索欄を閉じること**（2026-12-19 の決定）。開いたままだと、前の
+    /// ノートの「現在の一致」の位置が新しいノートの無関係な文字を指す。
+    #[test]
+    fn switching_notes_closes_the_find_field() {
+        let (_dir, mut app) = app_with_vault("find-switch");
+        send(&mut app, Message::NoteSelected(0));
+        find_in(&mut app, "本文");
+
+        send(&mut app, Message::NoteSelected(1));
+        flush_saves(&mut app);
+        assert_eq!(app.selected, Some(1));
+        assert!(app.find.is_none(), "切り替えても検索欄が開いたまま");
+    }
+
+    /// パレット・リネームを開いたら検索欄を畳むこと（被さるものは同時に 1 つ）。
+    #[test]
+    fn the_palette_and_rename_close_the_find_field() {
+        let (_dir, mut app) = app_with_body("find-overlays", "墨", 0, 0);
+        find_in(&mut app, "墨");
+        send(&mut app, Message::PaletteOpen);
+        assert!(app.find.is_none(), "パレットと検索欄が同時に開いている");
+
+        send(&mut app, Message::PaletteClose);
+        find_in(&mut app, "墨");
+        send(&mut app, Message::RenameStarted);
+        assert!(app.find.is_none(), "リネーム欄と検索欄が同時に開いている");
+    }
+
+    /// 検索欄が開いている間は `Cmd+Z` を効かせないこと（issue 11 の制約。パレット・リネームと同じ）。
+    #[test]
+    fn undo_is_disabled_while_the_find_field_is_open() {
+        let (_dir, mut app) = app_with_body("find-undo", "墨", 0, 3);
+        send(&mut app, insert('汁'));
+        find_in(&mut app, "墨");
+
+        send(&mut app, pressed(key("z"), keyboard::Modifiers::COMMAND));
+        assert_eq!(app.content.text(), "墨汁", "検索欄が開いているのに undo が走った");
+    }
+
+    /// **検索欄を開いている間の `Cmd+⌫` でノートを退避しないこと**（Codex レビュー P1）。
+    /// 入力欄で `Cmd+⌫` は「行頭まで消す」の手癖で、検索語を消すつもりでノートが消える。
+    #[test]
+    fn cmd_backspace_does_not_delete_the_note_while_finding() {
+        let (_dir, mut app) = app_with_body("find-cmd-bsp", "墨", 0, 0);
+        let path = app.notes[0].path.clone();
+        find_in(&mut app, "墨");
+
+        send(&mut app, pressed(named(keyboard::key::Named::Backspace), keyboard::Modifiers::COMMAND));
+        flush_saves(&mut app);
+        assert!(path.exists(), "検索欄で Cmd+⌫ を押したらノートが退避された");
+        assert_eq!(app.notes.len(), 2);
+    }
+
+    /// **`Cmd+V` の貼り付けは検索欄に入ること**（Codex レビュー P2）。⌘ のガード（ADR-0010）は
+    /// `on_input` だけに掛け、貼り付けは `on_paste` で別に受ける。
+    #[test]
+    fn pasting_into_the_find_field_is_accepted() {
+        let (_dir, mut app) = app_with_body("find-paste", "硯と墨汁", 0, 0);
+        send(&mut app, pressed(key("f"), keyboard::Modifiers::COMMAND));
+
+        app.modifiers = keyboard::Modifiers::COMMAND;
+        send(&mut app, Message::FindQueryPasted("墨汁".to_string()));
+        assert_eq!(app.find.as_ref().map(|f| f.query.as_str()), Some("墨汁"));
+        assert_eq!(app.content.selection().as_deref(), Some("墨汁"), "貼り付けた語で探していない");
+    }
+
+    /// **欄を開いたまま本文を編集したら「一致なし」を数え直すこと**（Codex レビュー P2）。
+    /// 数え直さないと、無かった語を打ち足しても「一致なし」のまま、最後の一致を消しても
+    /// 一致ありのまま残る。カーソルは動かさない（打っている最中に飛ばない）。
+    #[test]
+    fn editing_while_finding_refreshes_whether_anything_matches() {
+        let (_dir, mut app) = app_with_body("find-edit", "墨", 0, 3);
+        find_in(&mut app, "墨汁");
+        assert!(!app.find.as_ref().unwrap().found, "無い語なのに一致ありになっている");
+
+        send(&mut app, insert('汁'));
+        assert!(app.find.as_ref().unwrap().found, "打ち足しても一致なしのまま");
+        assert_eq!(app.content.cursor(), cursor_at(0, 6, None), "編集でカーソルが飛んだ");
+
+        send(&mut app, Message::Edit(text_editor::Action::Edit(text_editor::Edit::Backspace)));
+        assert!(!app.find.as_ref().unwrap().found, "一致を消しても一致ありのまま");
+    }
+
+    /// プレビュー中・ノート未選択の `Cmd+F` は何もしないこと（探す本文が画面に無い）。
+    #[test]
+    fn cmd_f_does_nothing_without_an_editor() {
+        let (_dir, mut app) = app_with_body("find-preview", "墨", 0, 0);
+        send(&mut app, Message::TogglePreview);
+        send(&mut app, pressed(key("f"), keyboard::Modifiers::COMMAND));
+        assert!(app.find.is_none(), "プレビュー中に検索欄が開いた");
+
+        send(&mut app, Message::TogglePreview);
+        find_in(&mut app, "墨");
+        send(&mut app, pressed(key("v"), keyboard::Modifiers::COMMAND | keyboard::Modifiers::SHIFT));
+        assert!(app.preview.is_none(), "検索欄が開いているのにプレビューへ切り替わった");
     }
 }
