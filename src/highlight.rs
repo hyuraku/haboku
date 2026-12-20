@@ -11,6 +11,7 @@
 
 use std::ops::Range;
 
+use haboku::fuzzy;
 use iced::advanced::text::highlighter;
 
 /// 1 行の中のハイライト区分。
@@ -22,6 +23,27 @@ pub enum Kind {
     Heading,
     /// フェンスコードブロック（フェンス行も含む）とインラインコード。
     Code,
+    /// ノート内検索の一致（issue 11）。
+    Match,
+    /// ノート内検索の現在の一致。`Cmd+G` で次に進む起点。
+    CurrentMatch,
+}
+
+/// ハイライタの設定。**ノート内検索（issue 11）の一致を塗るためだけにある。**
+///
+/// 一致をハイライタで塗るのは、iced の `text_editor` がフォーカスのある間しか選択を描かない
+/// ため（iced_widget 0.14.2 `text_editor.rs:1021`）。検索欄に打っている間はエディタに
+/// フォーカスが無く、`move_to` で張った選択は画面に出ない。
+///
+/// iced は描画のたびにこれを前回の値と `==` で比べ、違えば `update` で先頭から塗り直す。
+/// 一致は**行ごとにハイライタの中で数える**（描画の段で、見えている行までしか走らない）。
+/// `view()` では値を組み立てて渡すだけ（Done の定義: `view()` 構築 1ms 未満）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Find {
+    /// 検索語。空なら何も塗らない（`fuzzy::find_all` が空クエリで何も返さない）。
+    pub query: String,
+    /// 現在の一致の `(行, 行内の開始バイト)`。
+    pub current: Option<(usize, usize)>,
 }
 
 /// 行を跨いで持ち越す状態。**行頭時点**の状態を表す。
@@ -114,21 +136,24 @@ fn inline_code_spans(line: &str) -> Vec<(Range<usize>, Kind)> {
 pub struct MarkdownHighlighter {
     states: Vec<LineState>,
     current_line: usize,
+    find: Find,
 }
 
 impl highlighter::Highlighter for MarkdownHighlighter {
-    type Settings = ();
+    type Settings = Find;
     type Highlight = Kind;
     type Iterator<'a> = std::vec::IntoIter<(Range<usize>, Kind)>;
 
-    fn new(_settings: &Self::Settings) -> Self {
+    fn new(settings: &Self::Settings) -> Self {
         MarkdownHighlighter {
             states: vec![LineState::Normal],
             current_line: 0,
+            find: settings.clone(),
         }
     }
 
-    fn update(&mut self, _new_settings: &Self::Settings) {
+    fn update(&mut self, new_settings: &Self::Settings) {
+        self.find = new_settings.clone();
         self.change_line(0);
     }
 
@@ -145,7 +170,17 @@ impl highlighter::Highlighter for MarkdownHighlighter {
 
     fn highlight_line(&mut self, line: &str) -> Self::Iterator<'_> {
         let state = *self.states.last().expect("states must not be empty");
-        let (spans, next) = classify_line(line, state, self.current_line == 0);
+        let (mut spans, next) = classify_line(line, state, self.current_line == 0);
+        // 一致は分類の**後ろ**に足す。iced は後のスパンで重なりを上書きするので、
+        // コードや見出しの中の一致も一致の色で塗られる（見出しの中では明朝が外れる）。
+        for range in fuzzy::find_all(&self.find.query, line) {
+            let kind = if self.find.current == Some((self.current_line, range.start)) {
+                Kind::CurrentMatch
+            } else {
+                Kind::Match
+            };
+            spans.push((range, kind));
+        }
         self.current_line += 1;
         self.states.push(next);
         spans
@@ -167,7 +202,7 @@ mod tests {
 
     /// 行の並びを順に流して、各行のスパンを集める。
     fn run(lines: &[&str]) -> Vec<Vec<(Range<usize>, Kind)>> {
-        let mut hl = MarkdownHighlighter::new(&());
+        let mut hl = MarkdownHighlighter::new(&Find::default());
         lines
             .iter()
             .map(|line| hl.highlight_line(line).collect())
@@ -238,7 +273,7 @@ mod tests {
 
     #[test]
     fn change_line_replays_state_from_that_line() {
-        let mut hl = MarkdownHighlighter::new(&());
+        let mut hl = MarkdownHighlighter::new(&Find::default());
         for line in ["```", "中身", "```"] {
             let _ = hl.highlight_line(line).count();
         }
@@ -254,9 +289,49 @@ mod tests {
         assert_eq!(spans, vec![]);
     }
 
+    /// ノート内検索（issue 11）: 一致は**分類のスパンの後ろ**に足すこと。iced は後のスパンで
+    /// 重なりを上書きするので、コードや見出しの中の一致も一致の色になる。
+    #[test]
+    fn find_matches_are_appended_after_the_markdown_spans() {
+        let find = Find { query: "墨".into(), current: None };
+        let mut hl = MarkdownHighlighter::new(&find);
+        let spans: Vec<_> = hl.highlight_line("`墨` と墨").collect();
+        assert_eq!(spans, vec![
+            (0..5, Kind::Code),
+            (1..4, Kind::Match),
+            (9..12, Kind::Match),
+        ]);
+    }
+
+    /// 現在の一致は `(行, 行内の開始バイト)` で指し、その 1 つだけが `CurrentMatch` になること。
+    /// 同じ行の別の一致も、別の行の同じ列の一致も `Match` のまま。
+    #[test]
+    fn only_the_current_match_is_marked_current() {
+        let find = Find { query: "墨".into(), current: Some((1, 6)) };
+        let mut hl = MarkdownHighlighter::new(&find);
+        let first: Vec<_> = hl.highlight_line("墨と墨").collect();
+        let second: Vec<_> = hl.highlight_line("墨と墨").collect();
+        assert_eq!(first, vec![(0..3, Kind::Match), (6..9, Kind::Match)]);
+        assert_eq!(second, vec![(0..3, Kind::Match), (6..9, Kind::CurrentMatch)]);
+    }
+
+    /// 検索語が変わったら先頭から塗り直すこと（`update` → `change_line(0)`）。
+    /// 塗り直さないと、消した語の色が画面に残る。
+    #[test]
+    fn changing_the_query_rehighlights_from_the_top() {
+        let mut hl = MarkdownHighlighter::new(&Find::default());
+        let _ = hl.highlight_line("墨").count();
+        assert_eq!(hl.current_line(), 1);
+
+        hl.update(&Find { query: "墨".into(), current: None });
+        assert_eq!(hl.current_line(), 0);
+        let spans: Vec<_> = hl.highlight_line("墨").collect();
+        assert_eq!(spans, vec![(0..3, Kind::Match)]);
+    }
+
     #[test]
     fn change_line_beyond_known_lines_restarts() {
-        let mut hl = MarkdownHighlighter::new(&());
+        let mut hl = MarkdownHighlighter::new(&Find::default());
         let _ = hl.highlight_line("# a").count();
         hl.change_line(99);
         assert_eq!(hl.current_line(), 0);

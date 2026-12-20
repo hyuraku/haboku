@@ -110,23 +110,53 @@ pub fn contains_query(query: &str, target: &str) -> Option<Range<usize>> {
         if first != needle[0] {
             continue;
         }
-        let mut rest = outer.clone();
-        let mut end = head.end;
-        let mut matched = 1;
-        while matched < needle.len() {
-            match rest.next() {
-                Some((range, c)) if c == needle[matched] => {
-                    matched += 1;
-                    end = range.end;
-                }
-                _ => break,
-            }
-        }
-        if matched == needle.len() {
+        if let Some((end, _)) = rest_matches(&needle[1..], outer.clone(), head.end) {
             return Some(head.start..end);
         }
     }
     None
+}
+
+/// `query` が `target` に連続して現れる位置を**全部**、前から重ならないように返す
+/// （ノート内検索。issue 11）。範囲は `target` 基準のバイト範囲。
+///
+/// 規則は `contains_query` と同じ（`folded()` を通る・空クエリは何も当たらない）。
+/// 重ならないのは VS Code・Safari の数え方に合わせたため（`aaa` の中の `aa` は 1 つ）。
+pub fn find_all(query: &str, target: &str) -> Vec<Range<usize>> {
+    let needle: Vec<char> = folded(query).map(|(_, c)| c).collect();
+    let mut hits = Vec::new();
+    if needle.is_empty() {
+        return hits;
+    }
+
+    let mut outer = folded(target);
+    while let Some((head, first)) = outer.next() {
+        if first != needle[0] {
+            continue;
+        }
+        if let Some((end, after)) = rest_matches(&needle[1..], outer.clone(), head.end) {
+            hits.push(head.start..end);
+            // 一致の後ろから続ける（重ねない）。
+            outer = after;
+        }
+    }
+    hits
+}
+
+/// 先頭 1 文字が当たった後、残りの `rest` が `chars` に続くか。
+/// 当たれば (一致の終端, 一致の直後から読むイテレータ) を返す。
+fn rest_matches<'a>(
+    rest: &[char],
+    mut chars: Folded<'a>,
+    mut end: usize,
+) -> Option<(usize, Folded<'a>)> {
+    for &want in rest {
+        match chars.next() {
+            Some((range, c)) if c == want => end = range.end,
+            _ => return None,
+        }
+    }
+    Some((end, chars))
 }
 
 /// 抜粋で一致箇所の手前に見せる文字数。前後の文脈が無いと「なぜ当たったか」が読めない。
@@ -398,6 +428,35 @@ mod tests {
         assert!(contains_query("", "なんでも書いてある本文").is_none());
         // タイトル側は逆に「全部当たる」。この非対称は意図したもの。
         assert!(match_query("", "なんでも書いてある本文").is_some());
+    }
+
+    /// ノート内検索（issue 11）: 一致を前から全部、**元の文字列のバイト範囲**で返すこと。
+    /// `move_to` の列はバイト位置なので、日本語の範囲がずれるとジャンプ先が壊れる。
+    #[test]
+    fn find_all_returns_every_occurrence_as_byte_ranges() {
+        let target = "墨と墨汁と墨";
+        let hits = find_all("墨", target);
+        assert_eq!(hits, vec![0..3, 6..9, 15..18]);
+        for hit in &hits {
+            assert_eq!(&target[hit.clone()], "墨");
+        }
+        assert_eq!(find_all("墨汁", target), vec![6..12]);
+        assert!(find_all("硯", target).is_empty());
+        assert!(find_all("", target).is_empty(), "空クエリは当たらない（contains_query と同じ）");
+    }
+
+    /// 一致は重ならない。`aaa` から `aa` を探すと 1 つ（VS Code・Safari と同じ数え方）。
+    #[test]
+    fn find_all_does_not_overlap() {
+        assert_eq!(find_all("aa", "aaaa"), vec![0..2, 2..4]);
+        assert_eq!(find_all("aa", "aaa"), vec![0..2]);
+    }
+
+    /// 正規化の規則はパレットの本文検索（`contains_query`）と同じであること。
+    #[test]
+    fn find_all_normalizes_like_contains_query() {
+        assert_eq!(find_all("iced", "Iced と ICED"), vec![0..4, 9..13]);
+        assert_eq!(find_all("ぼ", "ﾎﾞｰﾄとぼ"), vec![0..6, 15..18]);
     }
 
     /// 抜粋は 1 行に収まり、切った側に `…` が付き、範囲がそのぶんずれること。
