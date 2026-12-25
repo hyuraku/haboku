@@ -3,10 +3,10 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>haboku：ローカル Markdown のメモアプリ</title>
-    <meta name="description" content="haboku は、ディスクにある Markdown ファイルをそのまま開いて書く macOS 向けのメモアプリです。約 1200 件の vault を 30.2ms で読み込み、編集していないノートには書き込みません。">
-    <meta name="theme-color" content="#18161A">
-    <meta property="og:title" content="haboku：ローカル Markdown のメモアプリ">
+    <title>haboku | Mac用のMarkdownメモアプリ</title>
+    <meta name="description" content="habokuはMac用のMarkdownメモアプリです。手元のフォルダをそのまま開いて、メモを編集できます。">
+    <meta name="theme-color" content="#f6ece1">
+    <meta property="og:title" content="haboku | Mac用のMarkdownメモアプリ">
     <meta property="og:description" content="ディスクにある Markdown ファイルをそのまま開いて書く、macOS 向けのメモアプリ。">
     <meta property="og:type" content="website">
     <meta property="og:image" content="icon-1024.png">
@@ -14,53 +14,38 @@
     <link rel="apple-touch-icon" href="icon-1024.png">
     <link rel="stylesheet" href="styles.css">
   </head>
-  <body>
-    <div class="grain" aria-hidden="true"></div>
-    <div class="sumi" aria-hidden="true"></div>
-
-    <header class="masthead">
-      <a class="wordmark" href="#top">
-        <img src="icon-1024.png" alt="" width="28" height="28">
-        <span>haboku</span>
+  <body id="top">
+    <header>
+      <a class="brand" href="#top">
+        <img src="brush.webp" alt="" width="32" height="20">haboku
       </a>
       <nav aria-label="ページ内ナビゲーション">
-        <a href="#keys">キー</a>
-        <a href="#install">導入</a>
-        <a class="external" href="https://github.com/hyuraku/haboku">GitHub<span aria-hidden="true">↗</span></a>
+        <a href="#keys">ショートカット</a>
+        <a href="#install">始め方</a>
+        <a class="github" href="https://github.com/hyuraku/haboku" title="GitHubでhabokuを見る">
+          <img src="github.svg" width="24" height="24" alt="GitHubでhabokuを見る">
+        </a>
       </nav>
     </header>
 
-    <span class="rakkan" aria-hidden="true">幽玄</span>
-
-    <main id="top">
+    <main>
       <section class="hero">
-        <div class="hero-mark reveal" style="--d:0ms">
-          <img src="icon-1024.png" alt="haboku のアイコン。濃墨の地に生成りの一筆。" width="220" height="220">
-        </div>
-
-        <p class="kicker reveal" style="--d:60ms"><span>Mac用Markdownメモアプリ</span></p>
-        <h1 class="reveal" style="--d:120ms">
-          <em>Markdown</em> を<br>
-          開いて、探して、書く
-        </h1>
-        <p class="lead reveal" style="--d:200ms">
-          haboku は macOS 向けのメモアプリです。
-          ノートはディスクにある普通の <code>.md</code> のままなので、アプリを消しても一つも失われません。
-        </p>
-
-        <div class="actions reveal" style="--d:280ms">
-          <a class="btn primary" href="#install">はじめる</a>
-          <a class="btn ghost" href="https://github.com/hyuraku/haboku">ソースを読む</a>
-        </div>
-
+        <img class="brush" src="brush.webp" alt="" width="1610" height="977">
+        <h1>Mac用の<wbr>Markdown<br>メモアプリ</h1>
+        <p>手元のフォルダをそのまま開いて、<span>メモを編集できます。</span></p>
+        <a class="button" href="#install">起動手順を見る<img src="next.svg" width="16" height="16" alt=""></a>
       </section>
+
+      <figure aria-label="habokuの試作画面">
+        <div class="list"><img src="editor.webp" width="1024" height="800" alt="ノート一覧から「余白と情報の階層」を選び、Markdownで編集している画面"></div>
+        <div class="detail"><img src="editor.webp" width="1024" height="800" alt=""></div>
+      </figure>
 
       <section class="keys" id="keys">
         <div class="section-head">
-          <h2>キーバインドの一覧</h2>
+          <h2>キーボードショートカット</h2>
         </div>
-        <table>
-          <caption>キーバインドの一覧</caption>
+        <table aria-label="キーボードショートカット">
           <tbody>
             <tr>
               <th scope="row"><kbd>⌘</kbd><kbd>P</kbd></th>
@@ -101,12 +86,12 @@
 
       <section class="install" id="install">
         <div class="section-head">
-          <h2>ソースから動かす手順</h2>
+          <h2>ソースから起動する手順</h2>
           <p>配布しているのは macOS 向けのソースです。stable の Rust ツールチェイン（edition 2024）が要ります。</p>
         </div>
-        <pre><code><span class="p">$</span> git clone https://github.com/hyuraku/haboku.git
-<span class="p">$</span> cd haboku
-<span class="p">$</span> cargo run --release</code></pre>
+        <pre><code>git clone https://github.com/hyuraku/haboku.git
+cd haboku
+cargo run --release</code></pre>
         <p class="note">
           初回の起動でノートの置き場所を選びます。既定の候補は <code>~/Documents/haboku</code> です。
           すでにある Markdown のフォルダを選んだ場合は、それをそのまま vault として開きます。
@@ -116,9 +101,11 @@
     </main>
 
     <footer>
-      <p class="foot-mark"><img src="icon-1024.png" alt="" width="24" height="24"><strong>haboku</strong></p>
+      <p class="brand"><img src="brush.webp" alt="" width="32" height="20">haboku</p>
       <p class="foot-meta">
-        <a href="https://github.com/hyuraku/haboku">GitHub</a>
+        <a class="github" href="https://github.com/hyuraku/haboku" title="GitHubでhabokuを見る">
+          <img src="github.svg" width="24" height="24" alt="GitHubでhabokuを見る">
+        </a>
         <span>MIT License</span>
         <span>Rust 2024</span>
         <span>iced 0.14</span>
